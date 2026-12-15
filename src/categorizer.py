@@ -70,45 +70,55 @@ def normalize_description(raw: str) -> str:
 # ---------------------------------------------------------------------------
 # Rule-based MCC heuristics (fallback when TF-IDF model unavailable)
 # ---------------------------------------------------------------------------
+# Real ISO 18245 merchant category codes. MCCs describe the *merchant* on
+# card debits; incoming credits (payroll, UPI/NEFT receipts) carry no MCC,
+# so income is identified from the descriptor instead.
 MCC_TO_CATEGORY: dict[int, TransactionCategory] = {
-    # Income / payroll
-    1711: TransactionCategory.SALARY,
-    1722: TransactionCategory.SALARY,
-    1733: TransactionCategory.SALARY,
-    5200: TransactionCategory.INCOME,
-    5541: TransactionCategory.INCOME,
-    5811: TransactionCategory.INCOME,
-    8999: TransactionCategory.INCOME,
-    # Expenses
-    5411: TransactionCategory.GROCERIES,
-    5499: TransactionCategory.GROCERIES,
-    5812: TransactionCategory.DINING,
-    5813: TransactionCategory.DINING,
-    1011: TransactionCategory.UTILITIES,
-    1022: TransactionCategory.UTILITIES,
-    1031: TransactionCategory.UTILITIES,
-    4111: TransactionCategory.TRANSPORT,
-    4121: TransactionCategory.TRANSPORT,
-    4131: TransactionCategory.TRANSPORT,
-    8011: TransactionCategory.HEALTH,
-    8021: TransactionCategory.HEALTH,
-    8049: TransactionCategory.HEALTH,
-    5912: TransactionCategory.SHOPPING,
-    5942: TransactionCategory.SHOPPING,
-    5999: TransactionCategory.SHOPPING,
-    7011: TransactionCategory.RENT,
-    7022: TransactionCategory.RENT,
-    7832: TransactionCategory.ENTERTAINMENT,
-    7841: TransactionCategory.ENTERTAINMENT,
-    # Risk categories
-    1221: TransactionCategory.GAMBLING,
-    7995: TransactionCategory.GAMBLING,
-    7996: TransactionCategory.GAMBLING,
-    7999: TransactionCategory.GAMBLING,
-    6514: TransactionCategory.CASH_ADVANCE,
+    # Groceries
+    5411: TransactionCategory.GROCERIES,   # Grocery stores, supermarkets
+    5499: TransactionCategory.GROCERIES,   # Misc food stores
+    # Dining
+    5812: TransactionCategory.DINING,      # Eating places, restaurants
+    5813: TransactionCategory.DINING,      # Bars, taverns, nightclubs
+    5814: TransactionCategory.DINING,      # Fast food
+    # Utilities
+    4900: TransactionCategory.UTILITIES,   # Electric, gas, water, sanitary
+    4814: TransactionCategory.UTILITIES,   # Telecom services
+    # Transport
+    4111: TransactionCategory.TRANSPORT,   # Local/suburban commuter transport
+    4121: TransactionCategory.TRANSPORT,   # Taxicabs, limousines
+    4131: TransactionCategory.TRANSPORT,   # Bus lines
+    5541: TransactionCategory.TRANSPORT,   # Service stations
+    5542: TransactionCategory.TRANSPORT,   # Automated fuel dispensers
+    7523: TransactionCategory.TRANSPORT,   # Parking lots, garages
+    # Health
+    5912: TransactionCategory.HEALTH,      # Drug stores, pharmacies
+    8011: TransactionCategory.HEALTH,      # Doctors
+    8021: TransactionCategory.HEALTH,      # Dentists, orthodontists
+    8062: TransactionCategory.HEALTH,      # Hospitals
+    # Shopping
+    5311: TransactionCategory.SHOPPING,    # Department stores
+    5651: TransactionCategory.SHOPPING,    # Family clothing stores
+    5941: TransactionCategory.SHOPPING,    # Sporting goods stores
+    5999: TransactionCategory.SHOPPING,    # Misc retail
+    # Rent (usually a bank transfer with no MCC; 6513 when paid by card)
+    6513: TransactionCategory.RENT,        # Real estate agents/managers, rentals
+    # Entertainment
+    7832: TransactionCategory.ENTERTAINMENT,  # Motion picture theaters
+    7997: TransactionCategory.ENTERTAINMENT,  # Membership clubs, gyms
+    # Gambling
+    7995: TransactionCategory.GAMBLING,    # Betting, casino chips, lottery
+    7800: TransactionCategory.GAMBLING,    # Government-owned lotteries
+    7801: TransactionCategory.GAMBLING,    # Government-licensed online casinos
+    7802: TransactionCategory.GAMBLING,    # Government-licensed horse/dog racing
+    9406: TransactionCategory.GAMBLING,    # Government-owned lotteries (non-US)
+    # Quasi-cash (money orders, wallet top-ups) — a liquidity-stress signal.
+    # ATM withdrawals (6011) are deliberately NOT mapped here: taking out
+    # your own deposit is not a cash advance.
+    6051: TransactionCategory.CASH_ADVANCE,
 }
 
-RISK_MCC_SET = {7995, 7996, 7999, 1221, 6514}
+RISK_MCC_SET = {7995, 7800, 7801, 7802, 9406, 6051}
 
 KEYWORD_MAP = {
     TransactionCategory.GAMBLING: ["CASINO", "GAMBLING", "BETTING", "GAMING", "LOTTERY", "SLOT"],
@@ -120,9 +130,18 @@ KEYWORD_MAP = {
     TransactionCategory.SHOPPING: ["CLOTHING", "SPORTS AUTHORITY", "DEPARTMENT STORE", "MALL"],
     TransactionCategory.RENT: ["RENT", "HOUSING PAYMENT", "APARTMENT"],
     TransactionCategory.ENTERTAINMENT: ["CINEMA", "MOVIE", "CLUB", "THEATER"],
+    TransactionCategory.CASH_ADVANCE: ["PAYDAY", "CASH ADVANCE", "CASH ADV"],
     TransactionCategory.SALARY: ["PAYROLL", "SALARY", "WAGES", "EMPLOYER"],
-    TransactionCategory.INCOME: ["DIRECT DEPOSIT", "TRANSFER IN", "ACH CREDIT"],
+    TransactionCategory.INCOME: ["DIRECT DEPOSIT", "TRANSFER IN", "ACH CREDIT", "NEFT CR", "UPI CR", "IMPS CR"],
+    # Moving your own money is neutral. Listed explicitly so "CASH" in a
+    # withdrawal is never read as a cash advance.
+    TransactionCategory.OTHER: ["ATM WITHDRAWAL", "CASH WITHDRAWAL", "CARD WITHDRAWAL", "CASH DEPOSIT"],
 }
+
+# The TF-IDF model is trained on a few seed phrases, so on unfamiliar text
+# it spreads probability almost evenly. Below this confidence its guess is
+# noise and the transaction is left as OTHER.
+ML_MIN_CONFIDENCE = 0.50
 
 
 # ---------------------------------------------------------------------------
@@ -235,9 +254,12 @@ class TransactionCategorizer:
 
         # 3. ML model
         if self.pipeline is not None:
-            pred = self.pipeline.predict([normalized])[0]
+            proba = self.pipeline.predict_proba([normalized])[0]
+            best = int(proba.argmax())
+            if proba[best] < ML_MIN_CONFIDENCE:
+                return TransactionCategory.OTHER
             try:
-                return TransactionCategory(pred)
+                return TransactionCategory(self.pipeline.classes_[best])
             except ValueError:
                 return TransactionCategory.OTHER
 
@@ -246,7 +268,9 @@ class TransactionCategorizer:
     def categorize_batch(self, transactions: list[TransactionNormalized]) -> list[TransactionNormalized]:
         """Batch-categorize pre-normalized transactions."""
         for txn in transactions:
-            txn.category = self.categorize(txn.description, txn.mcc)
+            txn.category = self.categorize(
+                txn.description, None if txn.amount > 0 else txn.mcc
+            )
             txn.clean_description = normalize_description(txn.description)
             txn.is_risk_mcc = txn.mcc in RISK_MCC_SET if txn.mcc else False
             if txn.category == TransactionCategory.GAMBLING:
@@ -294,8 +318,10 @@ def normalize_transactions(
         clean = normalize_description(txn["description"])
         mcc = txn.get("mcc")
 
-        # Determine category
-        category = categorizer.categorize(txn["description"], mcc)
+        # Determine category. MCCs describe card merchants, so they are
+        # only trusted on debits; a credit is categorised by descriptor.
+        is_credit = float(txn["amount"]) > 0
+        category = categorizer.categorize(txn["description"], None if is_credit else mcc)
         is_risk = (mcc in RISK_MCC_SET) if mcc else False
         if category == TransactionCategory.GAMBLING:
             is_risk = True

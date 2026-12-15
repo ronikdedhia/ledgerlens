@@ -20,24 +20,25 @@ BASE_DIR = Path(__file__).parent.parent
 OUTPUT_DIR = BASE_DIR / "data"
 OUTPUT_FILE = OUTPUT_DIR / "synthetic_transactions.json"
 
-# ── Merchant category codes (MCC) ──────────────────────────────────────────
-SALARY_MCCs = [1711, 1722, 1733]  # Payroll, Government, Corporate payroll
-INCOME_MCCs = [5200, 5541, 5811, 8999]  # Retail, Auto, Professional services, Misc
+# ── Merchant category codes (real ISO 18245 MCCs) ─────────────────────────
+# Credits (salary, client payments) carry no MCC in real bank feeds; the
+# categorizer identifies them from the descriptor. They are generated with
+# mcc=None below.
 EXPENSE_MCCs = {
-    "groceries": [5411, 5499],          # Supermarkets, Other food stores
-    "dining": [5812, 5813],              # Restaurants, Bars/Taverns
-    "utilities": [1011, 1022, 1031],     # Electric, Gas, Water
-    "transport": [4111, 4121, 4131],     # Gas stations, Parking, Public transit
-    "health": [8011, 8021, 8049],        # Doctor, Dentist, Other health
-    "shopping": [5912, 5942, 5999],      # Clothing, Sporting goods, Misc
-    "rent": [7011, 7022],                # Rent, Home mortgage
-    "entertainment": [7832, 7841],       # Movie theaters, Sports facilities
-    "gambling": [1221, 7995, 7996, 7999],
-    "cash_advance": [6514],
+    "groceries": [5411, 5499],          # Grocery stores, misc food stores
+    "dining": [5812, 5813, 5814],        # Restaurants, bars, fast food
+    "utilities": [4900, 4814],           # Utilities, telecom
+    "transport": [5541, 4111, 4121, 7523],  # Fuel, commuter transit, taxi, parking
+    "health": [5912, 8011, 8021],        # Pharmacy, doctors, dentists
+    "shopping": [5311, 5651, 5941, 5999],  # Dept store, clothing, sporting goods, misc
+    "rent": [6513],                      # Real-estate rentals
+    "entertainment": [7832, 7997],       # Cinemas, membership clubs/gyms
+    "gambling": [7995, 7801, 7802],      # Betting/casino, online casino, racing
+    "cash_advance": [6051],              # Quasi-cash (payday / wallet top-ups)
 }
-RISK_MCCs = {                          # High-risk or gambling-related
-    "gambling": [1221, 7995, 7996, 7999],   # Casinos, Off-track betting, Other gambling
-    "cash_advance": [6514],                # Cash advance
+RISK_MCCs = {
+    "gambling": [7995, 7801, 7802],
+    "cash_advance": [6051],
 }
 
 # ── Borrower personas ───────────────────────────────────────────────────────
@@ -93,21 +94,24 @@ def _generate_monthly_transactions(
     if persona_key == "irregular_freelancer":
         n_income = rng.randint(3, 7)
         income_amounts = [round(net_monthly * rng.uniform(0.08, 0.40), 2) for _ in range(n_income)]
-        income_mccs = INCOME_MCCs
+        income_descs = ["NEFT CR CLIENT PAYMENT", "UPI CR FREELANCE", "IMPS CR INVOICE"]
     else:
         n_income = 2
         income_amounts = [round((net_monthly / 2) * rng.uniform(0.9, 1.1), 2) for _ in range(n_income)]
-        income_mccs = SALARY_MCCs
+        income_descs = ["PAYROLL ACME CORP", "SALARY PAYMENT EMPLOYER", "DIRECT DEPOSIT PAYROLL"]
+    # Salaried borrowers keep one employer descriptor all month.
+    salary_desc = rng.choice(income_descs)
     for amt in income_amounts:
         iday = rng.randrange(days_in_month)
         idate = datetime(2026, 7 + month_offset, iday + 1)
-        mcc = rng.choice(income_mccs)
+        mcc = None
+        desc = rng.choice(income_descs) if persona_key == "irregular_freelancer" else salary_desc
         transactions.append(
             {
                 "id": f"{persona_key}_{idate.strftime('%Y%m%d')}_{rng.randint(1000, 9999)}",
                 "date": idate.strftime("%Y-%m-%d"),
                 "date_raw": idate.strftime("%d/%m/%Y"),
-                "description": _transaction_description(mcc, "income", rng),
+                "description": desc,
                 "mcc": mcc,
                 "amount": amt,
                 "balance_after": None,
@@ -131,6 +135,8 @@ def _generate_monthly_transactions(
         # Weight toward risk-relevant categories for certain personas
         if persona_key == "gambling_risk" and rng.random() < 0.25:
             cat = "gambling"
+        elif persona_key == "over_indebted" and rng.random() < 0.06:
+            cat = "cash_advance"
         else:
             cat = rng.choice(categories)
         mccs = EXPENSE_MCCs[cat]
@@ -200,34 +206,30 @@ def _transaction_description(mcc, cat, rng):
     # Common bank descriptor mappings
     descriptors = {
         5411: ["GROCERY STORE #123", "SUPERMARKET #45", "FOOD MART #7B"],
+        5499: ["BIGBASKET ORDER", "FOOD MART #7B"],
         5812: ["RESTAURANT XYZ", "BAR & GRILL #8", "EATERY DINER"],
         5813: ["TAVERN PUB", "NIGHTCLUB ENTRY"],
-        1011: ["ELECTRIC COMPANY", "POWER UTILITY"],
-        1022: ["GAS COMPANY", "NATURAL GAS"],
-        1031: ["WATER DEPT"],
-        4111: ["SHELL GAS", "EXXON STATION", "MOBILE"],
-        4121: ["PARKING GARAGE #3"],
-        4131: ["METRO CARD", "TRANSIT AUTHORITY"],
+        5814: ["QUICK BURGER #31", "PIZZA EXPRESS"],
+        4900: ["ELECTRIC COMPANY", "POWER UTILITY", "WATER DEPT"],
+        4814: ["MOBILE RECHARGE", "BROADBAND BILL"],
+        5541: ["SHELL GAS #482", "EXXON STATION", "HP PETROL PUMP"],
+        4111: ["METRO CARD", "TRANSIT AUTHORITY"],
+        4121: ["UBER TRIP", "CITY TAXI"],
+        7523: ["PARKING GARAGE #3"],
+        5912: ["APOLLO PHARMACY", "DRUG STORE #9"],
         8011: ["DR. SMITH MD", "COMMUNITY CLINIC"],
         8021: ["DENTAL OFFICE"],
-        8049: ["HEALTH CENTER"],
-        5912: ["CLOTHING SHOP #2", "MALL STORE"],
-        5942: ["SPORTS AUTHORITY"],
-        5999: ["DEPARTMENT STORE"],
-        7011: ["APARTMENT RENT", "HOUSING PAYMENT"],
-        7022: ["MORTGAGE CO"],
+        5311: ["DEPARTMENT STORE"],
+        5651: ["CLOTHING SHOP #2", "MALL STORE"],
+        5941: ["SPORTS AUTHORITY"],
+        5999: ["AMAZON MKTPLACE", "GENERAL STORE"],
+        6513: ["APARTMENT RENT", "HOUSING PAYMENT"],
         7832: ["CINEMAplex", "MOVIE THEATER"],
-        7841: ["HEALTH & RACQUET CLUB"],
-        1221: ["CASINO RESORT"],
-        7995: ["OFF-TRACK BETTING"],
-        7996: ["GAMING CENTER"],
-        1711: ["PAYROLL ACME CORP", "PAYROLL #8821"],
-        1722: ["DIRECT DEPOSIT PAYROLL"],
-        1733: ["SALARY PAYMENT EMPLOYER"],
-        5200: ["GENERAL STORE"],
-        5541: ["AUTO PARTS"],
-        5811: ["BEVERAGE STORE"],
-        8999: ["MISCELLANEOUS"],
+        7997: ["HEALTH & RACQUET CLUB", "GYM MEMBERSHIP"],
+        7995: ["CASINO RESORT", "OFF-TRACK BETTING"],
+        7801: ["ONLINE CASINO", "BETTING APP"],
+        7802: ["RACE COURSE BETTING"],
+        6051: ["PAYDAY LOAN FEE", "CASH ADVANCE KIOSK"],
     }
     lst = descriptors.get(mcc, ["TRANSACTION"])
     return rng.choice(lst)

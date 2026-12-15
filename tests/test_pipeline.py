@@ -192,7 +192,20 @@ class TestCategorizer:
         cat = TransactionCategorizer()
         assert cat.categorize("ANYTHING", mcc=5411) == TransactionCategory.GROCERIES
         assert cat.categorize("ANYTHING", mcc=7995) == TransactionCategory.GAMBLING
-        assert cat.categorize("ANYTHING", mcc=7011) == TransactionCategory.RENT
+        assert cat.categorize("ANYTHING", mcc=6513) == TransactionCategory.RENT
+        # Real ISO 18245 codes: 5541 is a fuel station, 7011 is a hotel.
+        assert cat.categorize("ANYTHING", mcc=5541) == TransactionCategory.TRANSPORT
+        assert cat.categorize("HOTEL", mcc=7011) != TransactionCategory.RENT
+
+    def test_credit_ignores_mcc(self):
+        from src.categorizer import normalize_transactions
+        cat = TransactionCategorizer()
+        out = normalize_transactions([{
+            "transaction_id": "c1", "account_id": "a", "raw_date": "2026-10-01",
+            "description": "PAYROLL ACME CORP", "amount": 3000.0,
+            "direction": "credit", "mcc": 5541, "balance_after": 3000.0,
+        }], cat)
+        assert out[0].category == TransactionCategory.SALARY
 
     def test_keyword_categorization(self):
         cat = TransactionCategorizer()
@@ -496,21 +509,27 @@ _MODEL_PATH = _Path(__file__).resolve().parent.parent / "models" / "xgboost_mode
 
 @pytest.mark.skipif(not _MODEL_PATH.exists(), reason="model not trained yet")
 class TestAPI:
-    def _good_payload(self, loan_amount):
+    def _good_payload(self, loan_amount, days=90):
+        """Salaried borrower: two paychecks a month, modest spending."""
+        from datetime import date as _date, timedelta as _td
+        end = _date(2026, 12, 31)
+        rows, bal = [], 3000.0
+        for d in range(days, -1, -1):
+            day = end - _td(days=d)
+            if day.day in (1, 15):
+                rows.append((day, 2500.0, "PAYROLL ACME CORP", None))
+            if d % 2 == 0:
+                rows.append((day, -90.0, "GROCERY STORE #123", 5411))
+            if day.day == 3:
+                rows.append((day, -1200.0, "APARTMENT RENT", 6513))
         txns = []
-        for i, (d, amt, desc, mcc, bal) in enumerate([
-            ("2026-10-15", 4000.0, "PAYROLL ACME CORP", 1711, 5000.0),
-            ("2026-11-15", 4100.0, "PAYROLL ACME CORP", 1711, 6500.0),
-            ("2026-12-15", 4050.0, "PAYROLL ACME CORP", 1711, 8000.0),
-            ("2026-12-18", -300.0, "GROCERY STORE #123", 5411, 7700.0),
-            ("2026-12-20", -1200.0, "APARTMENT RENT", 7011, 6500.0),
-            ("2026-12-22", -120.0, "ELECTRIC COMPANY", 1011, 6380.0),
-        ]):
+        for i, (day, amt, desc, mcc) in enumerate(rows):
+            bal += amt
             txns.append({
                 "transaction_id": f"g{i}", "account_id": "acc_good",
-                "raw_date": d, "description": desc, "amount": amt,
+                "raw_date": day.isoformat(), "description": desc, "amount": amt,
                 "direction": "credit" if amt >= 0 else "debit",
-                "mcc": mcc, "balance_after": bal,
+                "mcc": mcc, "balance_after": round(bal, 2),
             })
         return {"borrower_id": "b_good", "account_id": "acc_good",
                 "loan_amount_requested": loan_amount, "loan_term_months": 12,
@@ -519,19 +538,58 @@ class TestAPI:
     def test_health_and_affordability_gate(self):
         from fastapi.testclient import TestClient
         from src.api import app
-
         with TestClient(app) as client:
             health = client.get("/health")
             assert health.status_code == 200
             assert health.json()["model_loaded"] is True
-
             # Same borrower, affordable loan -> not affordability-denied
             ok = client.post("/underwrite", json=self._good_payload(20_000)).json()
             assert ok["decision"] in {"approved", "manual_review"}
             assert ok["metadata"]["emi_to_income_ratio"] < 0.75
-
+            assert ok["metadata"]["insufficient_data_reasons"] == []
+            assert len(ok["categorized_transactions"]) == len(self._good_payload(1)["transactions"])
             # Same borrower, absurd loan -> affordability gate denies (41)
             huge = client.post("/underwrite", json=self._good_payload(5_000_000)).json()
             assert huge["decision"] == "denied"
             assert huge["metadata"]["affordability_gate_applied"] is True
             assert "41" in huge["adverse_action"]["ecoa_reason_codes"]
+
+    def test_thin_file_returns_insufficient_data(self):
+        from fastapi.testclient import TestClient
+        from src.api import app
+        with TestClient(app) as client:
+            thin = client.post("/underwrite", json=self._good_payload(10_000, days=20)).json()
+            assert thin["decision"] == "insufficient_data"
+            assert thin["adverse_action"] is None
+            assert any("days of transaction history" in r
+                       for r in thin["metadata"]["insufficient_data_reasons"])
+
+    def test_score_endpoint_matches_underwrite(self):
+        from fastapi.testclient import TestClient
+        from src.api import app
+        with TestClient(app) as client:
+            full = client.post("/underwrite", json=self._good_payload(20_000)).json()
+            feats = {k: v for k, v in full["features"].items() if k != "emi_to_income_ratio"}
+            what_if = client.post("/score", json={
+                "features": feats, "loan_amount_requested": 20_000, "loan_term_months": 12,
+                "history_days": full["metadata"]["history_days"],
+                "n_transactions_90d": full["metadata"]["n_transactions_90d"],
+            }).json()
+            assert what_if["decision"] == full["decision"]
+            assert what_if["score"] == full["score"]
+            # Worsening the expense ratio must not lower P(default)
+            worse = dict(feats, expense_ratio_30d=feats["expense_ratio_30d"] + 1.0)
+            worse_resp = client.post("/score", json={
+                "features": worse, "loan_amount_requested": 20_000,
+            }).json()
+            assert (worse_resp["score"]["probability_of_default"]
+                    >= what_if["score"]["probability_of_default"])
+
+    def test_model_card(self):
+        from fastapi.testclient import TestClient
+        from src.api import app
+        with TestClient(app) as client:
+            card = client.get("/model-card").json()
+            for key in ("auc", "ks", "brier_calibrated", "baseline_logreg_auc"):
+                assert key in card["metrics"]
+            assert "feature_stats" in card and "calibration_curve" in card

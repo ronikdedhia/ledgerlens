@@ -2,8 +2,16 @@
 Train the XGBoost credit model with monotonic constraints,
 run Fairlearn bias audit, and persist model + SHAP explainer.
 
-Training data
--------------
+    python -m src.train_model                    # synthetic personas → models/
+    python -m src.train_model --dataset berka    # real Berka loans   → models/berka/
+
+Evaluation uses 5-fold out-of-fold (OOF) predictions grouped by borrower:
+every metric is computed on predictions for borrowers the fold's model
+never saw. The calibrator is fitted on those OOF predictions, and the
+final model is refit on all data.
+
+Training data (synthetic)
+-------------------------
 Synthetic transactions in ``data/synthetic_transactions.json``
 are featurized per borrower-account, then labelled by persona:
   - stable_salaried    → non-default (label 0)
@@ -33,6 +41,7 @@ gambling spend, lower balance), P(default) must not decrease.
 
 from __future__ import annotations
 
+import argparse
 import json
 import pickle
 from collections import Counter
@@ -43,10 +52,15 @@ import joblib
 import numpy as np
 import pandas as pd
 import shap
+from sklearn.calibration import calibration_curve
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import brier_score_loss, classification_report, roc_auc_score, roc_curve
 from sklearn.model_selection import StratifiedGroupKFold
-from sklearn.metrics import classification_report, roc_auc_score
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
 import xgboost as xgb
 
+from .calibration import ProbabilityCalibrator
 from .categorizer import CategorizerConfig, TransactionCategorizer, normalize_transactions
 from .feature_engineering import compute_features, features_to_dict
 
@@ -54,10 +68,47 @@ from .feature_engineering import compute_features, features_to_dict
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_PATH = PROJECT_ROOT / "data" / "synthetic_transactions.json"
 MODELS_DIR = PROJECT_ROOT / "models"
-MODEL_PATH = MODELS_DIR / "xgboost_model.joblib"
-EXPLAINER_PATH = MODELS_DIR / "shap_explainer.pkl"
-FEATURE_NAMES_PATH = MODELS_DIR / "feature_names.json"
 CAT_PATH = MODELS_DIR / "categorizer.pkl"
+
+# Each dataset trains into its own directory. The API loads every
+# directory that contains a model.
+MODEL_DIRS = {
+    "synthetic": MODELS_DIR,
+    "berka": MODELS_DIR / "berka",
+}
+
+# Decision policy, saved with the model and applied by the API. The
+# fairness audit uses the same approve cutoff, so it measures the
+# decision the API actually makes.
+POLICIES = {
+    "synthetic": {
+        "approve_below": 0.35,
+        "deny_at_or_above": 0.60,
+        "min_history_days": 60,
+        "min_transactions_90d": 20,
+        "min_transactions_30d": 10,
+    },
+    # Berka's base default rate is 11%, so the cutoffs sit closer to it.
+    # Its accounts average ~7 transactions a month (no card-level detail),
+    # so the density rules are lower. Illustrative policy, not a
+    # recommendation.
+    "berka": {
+        "approve_below": 0.15,
+        "deny_at_or_above": 0.40,
+        "min_history_days": 60,
+        "min_transactions_90d": 10,
+        "min_transactions_30d": 3,
+    },
+}
+
+XGB_PARAMS = {
+    "synthetic": dict(n_estimators=300, max_depth=5, learning_rate=0.08,
+                      subsample=0.85, colsample_bytree=0.85, reg_lambda=1.5, reg_alpha=0.1),
+    # 682 rows: shallow trees and strong regularisation.
+    "berka": dict(n_estimators=250, max_depth=2, learning_rate=0.04, min_child_weight=5,
+                  subsample=0.8, colsample_bytree=0.8, reg_lambda=5.0, reg_alpha=0.5),
+}
+CALIBRATION_METHOD = {"synthetic": "isotonic", "berka": "sigmoid"}
 
 # ── Feature list (must match FeatureSummary fields) ─────────────────────────
 FEATURE_NAMES = [
@@ -227,139 +278,311 @@ def _build_training_frame(categorizer: TransactionCategorizer) -> tuple[pd.DataF
 
     X_df = pd.DataFrame(rows, columns=FEATURE_NAMES)
     y = pd.Series(labels, name="default")
-    sens = pd.Series(sensitive, name="audit_group")
+    sens = pd.DataFrame({"audit_group": sensitive})
     grp = pd.Series(groups, name="account_id")
 
     return X_df, y, sens, grp
 
 
-def train_and_evaluate() -> dict:
+def _build_berka_frame(categorizer: TransactionCategorizer):
     """
-    Full training pipeline:
-      1. Build training frame from synthetic data.
-      2. Split train/test.
-      3. Train XGBoost with monotonic constraints.
-      4. Evaluate (AUC, classification report).
-      5. Fairlearn bias audit (demographic parity & equalized odds).
-      6. Persist model, explainer, feature names.
+    One row per real Berka loan: features from transactions before the
+    loan date, label 1 for status B/D. Sensitive attributes are the
+    owner's gender and age band (audit only, never features).
     """
-    MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    from . import berka
+
+    if not berka.available():
+        raise FileNotFoundError(
+            "Berka data not found. Run `python -m src.berka download` first."
+        )
+    loans = berka.load_loans()
+    rows, ids = [], []
+    for loan in loans.itertuples():
+        app = berka.application(loan.account_id)
+        normalized = normalize_transactions(app["transactions"], categorizer)
+        ref = datetime.fromisoformat(app["application_date"]).date()
+        rows.append(features_to_dict(compute_features(normalized, reference_date=ref)))
+        ids.append(app["account_id"])
+
+    X_df = pd.DataFrame(rows, columns=FEATURE_NAMES)
+    y = pd.Series(loans["label"].astype(float).to_numpy(), name="default")
+    sens = loans[["gender", "age_band"]].reset_index(drop=True)
+    grp = pd.Series(ids, name="account_id")
+    extra = loans[["loan_id", "date", "status"]].reset_index(drop=True)
+    return X_df, y, sens, grp, extra
+
+
+def _ks_statistic(y_true: np.ndarray, y_score: np.ndarray) -> float:
+    """Kolmogorov-Smirnov: max gap between the two classes' score CDFs."""
+    fpr, tpr, _ = roc_curve(y_true, y_score)
+    return float(np.max(tpr - fpr))
+
+
+def _bootstrap_auc_ci(
+    y: np.ndarray, p: np.ndarray, groups: np.ndarray, n: int = 1000, seed: int = 0
+) -> list[float]:
+    """95% CI for AUC, resampling whole borrowers (windows of one borrower
+    are correlated, so resampling rows would understate the uncertainty)."""
+    rng = np.random.default_rng(seed)
+    uniq, inverse = np.unique(groups, return_inverse=True)
+    members = [np.flatnonzero(inverse == g) for g in range(len(uniq))]
+    aucs = []
+    for _ in range(n):
+        idx = np.concatenate([members[g] for g in rng.integers(0, len(uniq), len(uniq))])
+        if y[idx].min() == y[idx].max():
+            continue
+        aucs.append(roc_auc_score(y[idx], p[idx]))
+    return [float(np.percentile(aucs, 2.5)), float(np.percentile(aucs, 97.5))]
+
+
+def _new_xgb(dataset: str) -> xgb.XGBClassifier:
+    return xgb.XGBClassifier(
+        **XGB_PARAMS[dataset],
+        monotone_constraints=MONOTONIC_TUPLE,
+        eval_metric="logloss",
+        random_state=42,
+    )
+
+
+def _new_baseline():
+    return make_pipeline(StandardScaler(), LogisticRegression(max_iter=2000))
+
+
+def _fairness(y_true, y_pred, sensitive: pd.DataFrame, cutoff: float, caveat: str) -> dict:
+    try:
+        from fairlearn.metrics import (
+            MetricFrame,
+            demographic_parity_difference,
+            equalized_odds_difference,
+        )
+    except ImportError:
+        return {"note": "fairlearn not available"}
+
+    report = {"decision_cutoff": cutoff, "caveat": caveat, "attributes": {}}
+    for attr in sensitive.columns:
+        groups = sensitive[attr].to_numpy()
+        dp = demographic_parity_difference(y_true, y_pred, sensitive_features=groups)
+        eo = equalized_odds_difference(y_true, y_pred, sensitive_features=groups)
+        mf = MetricFrame(
+            metrics={
+                "approval_rate": lambda yt, yp: 1.0 - np.mean(yp),
+                "default_rate": lambda yt, yp: float(np.mean(yt)),
+                "n": lambda yt, yp: float(len(yt)),
+            },
+            y_true=y_true, y_pred=y_pred, sensitive_features=groups,
+        )
+        print(f"  {attr}: DP diff {dp:.3f}, EO diff {eo:.3f}")
+        print(mf.by_group.round(3).to_string())
+        report["attributes"][attr] = {
+            "demographic_parity_difference": float(dp),
+            "equalized_odds_difference": float(eo),
+            "by_group": mf.by_group.to_dict(orient="index"),
+            "passed_dp_threshold": bool(dp < 0.20),
+            "passed_eo_threshold": bool(eo < 0.20),
+        }
+    return report
+
+
+def train_and_evaluate(dataset: str = "synthetic") -> dict:
+    """
+    Full training pipeline for ``dataset`` ("synthetic" or "berka"):
+      1. Build the feature frame.
+      2. 5-fold grouped OOF predictions for XGBoost and a logistic-
+         regression baseline.
+      3. Fit the calibrator on the OOF predictions.
+      4. Metrics on OOF predictions: AUC (+ bootstrap 95% CI), Gini, KS,
+         Brier raw/calibrated, calibration curve, ROC.
+      5. Fairlearn audit at the policy's approve cutoff.
+      6. Out-of-time check (Berka): train on loans before 1997, test after.
+      7. Refit on all data; persist model, calibrator, explainer, metadata.
+    """
+    if dataset not in MODEL_DIRS:
+        raise ValueError(f"unknown dataset {dataset!r}")
+    out_dir = MODEL_DIRS[dataset]
+    out_dir.mkdir(parents=True, exist_ok=True)
+    policy = POLICIES[dataset]
 
     categorizer = TransactionCategorizer(
         CategorizerConfig(vocabulary={}, model_path=CAT_PATH)
     )
     categorizer.load_or_train()
-    X, y, sensitive, groups = _build_training_frame(categorizer)
 
-    print(f"Training samples: {len(X)}")
-    print(f"Class distribution: {Counter(y)}")
-    print(f"Feature names: {FEATURE_NAMES}")
+    extra = None
+    if dataset == "berka":
+        X, y, sensitive, groups, extra = _build_berka_frame(categorizer)
+    else:
+        X, y, sensitive, groups = _build_training_frame(categorizer)
 
-    # Group-disjoint split: all windows of a borrower go to exactly one
-    # side, so the test AUC measures generalisation to unseen borrowers.
+    y_np = y.to_numpy().astype(int)
+    print(f"[{dataset}] samples: {len(X)}  borrowers: {groups.nunique()}  "
+          f"defaults: {int(y_np.sum())} ({y_np.mean():.1%})")
+
+    # ── Out-of-fold predictions ────────────────────────────────────────────
     sgkf = StratifiedGroupKFold(n_splits=5, shuffle=True, random_state=42)
-    train_idx, test_idx = next(sgkf.split(X, y, groups))
-    X_train, X_test = X.iloc[train_idx], X.iloc[test_idx]
-    y_train, y_test = y.iloc[train_idx], y.iloc[test_idx]
-    sens_test = sensitive.iloc[test_idx]
+    oof_raw = np.zeros(len(X))
+    oof_base = np.zeros(len(X))
+    for tr, te in sgkf.split(X, y_np, groups):
+        m = _new_xgb(dataset).fit(X.iloc[tr], y_np[tr])
+        oof_raw[te] = m.predict_proba(X.iloc[te])[:, 1]
+        b = _new_baseline().fit(X.iloc[tr], y_np[tr])
+        oof_base[te] = b.predict_proba(X.iloc[te])[:, 1]
 
-    # ── XGBoost with monotonic constraints ─────────────────────────────────
-    model = xgb.XGBClassifier(
-        n_estimators=300,
-        max_depth=5,
-        learning_rate=0.08,
-        subsample=0.85,
-        colsample_bytree=0.85,
-        reg_lambda=1.5,
-        reg_alpha=0.1,
-        monotone_constraints=MONOTONIC_TUPLE,
-        eval_metric="logloss",
-        random_state=42,
+    calibrator = ProbabilityCalibrator(CALIBRATION_METHOD[dataset]).fit(oof_raw, y_np)
+    oof_cal = calibrator.predict(oof_raw)
+
+    auc = roc_auc_score(y_np, oof_raw)
+    g_np = groups.to_numpy()
+    auc_ci = _bootstrap_auc_ci(y_np, oof_raw, g_np)
+    base_auc = roc_auc_score(y_np, oof_base)
+    base_ci = _bootstrap_auc_ci(y_np, oof_base, g_np)
+    ks = _ks_statistic(y_np, oof_raw)
+    brier_raw = brier_score_loss(y_np, oof_raw)
+    brier_cal = brier_score_loss(y_np, oof_cal)
+    brier_base_rate = brier_score_loss(y_np, np.full(len(y_np), y_np.mean()))
+    n_bins = 10 if len(X) > 1000 else 5
+    frac_pos, mean_pred = calibration_curve(y_np, oof_cal, n_bins=n_bins, strategy="quantile")
+    frac_pos_raw, mean_pred_raw = calibration_curve(y_np, oof_raw, n_bins=n_bins, strategy="quantile")
+    fpr, tpr, _ = roc_curve(y_np, oof_cal)
+
+    y_pred = (oof_cal >= policy["approve_below"]).astype(int)  # 1 = not approved
+    print("── Out-of-fold evaluation ──")
+    print(f"AUC {auc:.3f} (95% CI {auc_ci[0]:.3f}–{auc_ci[1]:.3f})  Gini {2 * auc - 1:.3f}  KS {ks:.3f}")
+    print(f"Logistic-regression baseline AUC {base_auc:.3f} (95% CI {base_ci[0]:.3f}–{base_ci[1]:.3f})")
+    print(f"Brier raw {brier_raw:.4f}  calibrated {brier_cal:.4f}  base-rate-only {brier_base_rate:.4f}")
+    print(f"Approval rate at cutoff {policy['approve_below']}: {1 - y_pred.mean():.1%}  "
+          f"default rate among approved: {y_np[y_pred == 0].mean() if (y_pred == 0).any() else float('nan'):.1%}")
+    print(classification_report(y_np, y_pred, target_names=["approved", "not approved"], zero_division=0))
+
+    # ── Fairness audit ─────────────────────────────────────────────────────
+    print(f"── Fairness audit at approve cutoff {policy['approve_below']} ──")
+    caveat = (
+        "Audit groups are synthetic and assigned independently of the label, "
+        "so this run can only show the pipeline works. It is not evidence "
+        "that the model is fair to real groups."
+        if dataset == "synthetic" else
+        "Real owner gender and age band from the Berka client table. Group "
+        "sizes are small (see n), so differences carry wide uncertainty. "
+        "Age-band gaps may partly reflect real differences in default rate."
     )
-    model.fit(X_train, y_train)
+    bias_report = _fairness(y_np, y_pred, sensitive, policy["approve_below"], caveat)
 
-    # ── Evaluation ──────────────────────────────────────────────────────────
-    y_pred = model.predict(X_test)
-    y_proba = model.predict_proba(X_test)[:, 1]
+    # ── Out-of-time check (Berka) ──────────────────────────────────────────
+    oot = None
+    if extra is not None:
+        cut = datetime(1997, 1, 1).date()
+        early = (extra["date"] < cut).to_numpy()
+        if early.sum() and (~early).sum() and y_np[~early].min() != y_np[~early].max():
+            m = _new_xgb(dataset).fit(X[early], y_np[early])
+            p = m.predict_proba(X[~early])[:, 1]
+            oot = {
+                "train_before": cut.isoformat(),
+                "n_train": int(early.sum()), "n_test": int((~early).sum()),
+                "defaults_test": int(y_np[~early].sum()),
+                "auc": float(roc_auc_score(y_np[~early], p)),
+                "caveat": "Later loans are mostly still running (status C/D), so "
+                          "the label means 'in debt so far' rather than 'never repaid'.",
+            }
+            print(f"Out-of-time AUC (train < {cut}, test ≥): {oot['auc']:.3f} "
+                  f"on {oot['n_test']} loans / {oot['defaults_test']} defaults")
 
-    auc = roc_auc_score(y_test, y_proba)
-    print(f"\n── XGBoost Evaluation ──")
-    print(f"Test AUC: {auc:.4f}")
-    print(classification_report(y_test, y_pred, target_names=["non-default", "default"]))
-
-    # ── SHAP explainer ──────────────────────────────────────────────────────
+    # ── Final model on all data ────────────────────────────────────────────
+    model = _new_xgb(dataset).fit(X, y_np)
     explainer = shap.TreeExplainer(model)
-    # Quick sanity: compute SHAP on a small test slice (modern Explainer
-    # call API preferred; shap_values() is deprecatedupstream).
-    sample = X_test.iloc[:5]
-    try:
-        shap_vals = explainer(sample).values
-    except Exception:
-        shap_vals = explainer.shap_values(sample)
-    # shap_values shape: (n_samples, n_features) for binary XGBoost
-    print(f"SHAP values computed: shape={np.array(shap_vals).shape}")
+    shap_base_value = float(np.ravel(explainer.expected_value)[-1])
 
-    # ── Fairlearn bias audit ────────────────────────────────────────────────
-    try:
-        from fairlearn.metrics import (
-            demographic_parity_difference,
-            equalized_odds_difference,
-            MetricFrame,
-        )
-
-        dp_diff = demographic_parity_difference(y_test, y_pred, sensitive_features=sens_test)
-        eo_diff = equalized_odds_difference(y_test, y_pred, sensitive_features=sens_test)
-
-        print(f"\n── Fairness Audit (Fairlearn) ──")
-        print(f"Demographic parity difference: {dp_diff:.4f}  (threshold: < 0.20)")
-        print(f"Equalized odds difference:    {eo_diff:.4f}  (threshold: < 0.20)")
-
-        # Per-group selection rates
-        mf = MetricFrame(
-            metrics={"selection_rate": lambda y_true, y_pred: y_pred.mean()},
-            y_true=y_test, y_pred=y_pred, sensitive_features=sens_test,
-        )
-        print("Selection rate by group:")
-        print(mf.by_group)
-
-        bias_report = {
-            "demographic_parity_difference": float(dp_diff),
-            "equalized_odds_difference": float(eo_diff),
-            "selection_rate_by_group": mf.by_group.to_dict(),
-            "passed_dp_threshold": bool(dp_diff < 0.20),
-            "passed_eo_threshold": bool(eo_diff < 0.20),
+    feature_stats = {
+        name: {
+            "p01": float(X[name].quantile(0.01)),
+            "p50": float(X[name].quantile(0.50)),
+            "p99": float(X[name].quantile(0.99)),
+            "min": float(X[name].min()),
+            "max": float(X[name].max()),
         }
-    except ImportError:
-        print("fairlearn not installed — skipping bias audit.")
-        bias_report = {"note": "fairlearn not available"}
-
-    # ── Persistence ─────────────────────────────────────────────────────────
-    joblib.dump(model, MODEL_PATH)
-    with open(EXPLAINER_PATH, "wb") as f:
-        pickle.dump(explainer, f)
-    with open(FEATURE_NAMES_PATH, "w") as f:
-        json.dump(FEATURE_NAMES, f, indent=2)
-
-    print(f"\n[OK] Model saved to {MODEL_PATH}")
-    print(f"[OK] Explainer saved to {EXPLAINER_PATH}")
-    print(f"[OK] Feature names saved to {FEATURE_NAMES_PATH}")
-
-    # Save training metadata
-    meta = {
-        "trained_at": datetime.now(timezone.utc).isoformat(),
-        "n_training_samples": int(len(X_train)),
-        "n_test_samples": int(len(X_test)),
-        "test_auc": float(auc),
-        "feature_names": FEATURE_NAMES,
-        "monotonic_constraints": MONOTONIC_TUPLE,
-        "class_distribution": {str(k): int(v) for k, v in Counter(y).items()},
-        "bias_audit": bias_report,
+        for name in FEATURE_NAMES
     }
-    with open(MODELS_DIR / "training_metadata.json", "w") as f:
-        json.dump(meta, f, indent=2)
 
+    joblib.dump(model, out_dir / "xgboost_model.joblib")
+    joblib.dump(calibrator, out_dir / "calibrator.joblib")
+    with open(out_dir / "shap_explainer.pkl", "wb") as f:
+        pickle.dump(explainer, f)
+    with open(out_dir / "feature_names.json", "w") as f:
+        json.dump(FEATURE_NAMES, f, indent=2)
+    if extra is not None:
+        # Out-of-fold PD per loan, so the UI can show an honest score for
+        # loans the final model was trained on.
+        pd.DataFrame({
+            "account_id": groups, "loan_id": extra["loan_id"], "status": extra["status"],
+            "label": y_np, "oof_pd": oof_cal,
+        }).to_csv(out_dir / "oof_predictions.csv", index=False)
+    print(f"\n[OK] Saved model, calibrator, explainer to {out_dir}")
+
+    limitations = {
+        "synthetic": [
+            "Trained on synthetic personas: metrics measure how well the model "
+            "separates the generator's personas, not real repayment risk.",
+            "No reject inference: real lenders only observe outcomes for approved loans.",
+            "Fairness audit groups are synthetic.",
+        ],
+        "berka": [
+            "Small sample: 682 loans and 76 defaults, so every metric has a wide "
+            "confidence interval (shown).",
+            "1990s Czech bank data in CZK. No merchant detail, so gambling and "
+            "most spending categories are absent; the model relies on income, "
+            "balances and overdrafts.",
+            "Reject inference is impossible: only granted loans are in the data.",
+            "Running loans (status C/D) have not finished, so some 'good' loans "
+            "may still default.",
+        ],
+    }[dataset]
+
+    meta = {
+        "model_name": dataset,
+        "model_version": "1.2.0",
+        "trained_at": datetime.now(timezone.utc).isoformat(),
+        "data": {
+            "synthetic": "synthetic (data/generate_synthetic_data.py, 4 personas)",
+            "berka": "Berka PKDD'99 Czech bank: real loans 1993–1998 (data/berka/)",
+        }[dataset],
+        "evaluation": "5-fold out-of-fold, grouped by borrower",
+        "n_samples": int(len(X)),
+        "n_borrowers": int(groups.nunique()),
+        "n_defaults": int(y_np.sum()),
+        "default_rate": float(y_np.mean()),
+        "calibration_method": calibrator.method,
+        "policy": policy,
+        "metrics": {
+            "auc": float(auc),
+            "auc_ci95": auc_ci,
+            "gini": float(2 * auc - 1),
+            "ks": ks,
+            "brier_raw": float(brier_raw),
+            "brier_calibrated": float(brier_cal),
+            "brier_base_rate": float(brier_base_rate),
+            "baseline_logreg_auc": float(base_auc),
+            "baseline_logreg_auc_ci95": base_ci,
+            "approval_rate_at_cutoff": float(1 - y_pred.mean()),
+        },
+        "out_of_time": oot,
+        "calibration_curve": {
+            "calibrated": {"mean_predicted": mean_pred.tolist(), "fraction_positive": frac_pos.tolist()},
+            "raw": {"mean_predicted": mean_pred_raw.tolist(), "fraction_positive": frac_pos_raw.tolist()},
+        },
+        "roc_curve": {"fpr": fpr.tolist(), "tpr": tpr.tolist()},
+        "shap_base_value": shap_base_value,
+        "feature_names": FEATURE_NAMES,
+        "monotonic_constraints": dict(MONOTONIC_CONSTRAINTS),
+        "feature_stats": feature_stats,
+        "class_distribution": {str(k): int(v) for k, v in Counter(y_np.tolist()).items()},
+        "bias_audit": bias_report,
+        "limitations": limitations,
+    }
+    with open(out_dir / "training_metadata.json", "w") as f:
+        json.dump(meta, f, indent=2, default=str)
     return meta
 
 
 if __name__ == "__main__":
-    train_and_evaluate()
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--dataset", choices=sorted(MODEL_DIRS), default="synthetic")
+    train_and_evaluate(parser.parse_args().dataset)

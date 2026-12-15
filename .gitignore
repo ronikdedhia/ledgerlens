@@ -1,6 +1,8 @@
 # Generated data (regenerate: python data/generate_synthetic_data.py)
 data/synthetic_transactions.json
 data/synthetic_summary.json
+# Berka PKDD'99 data (download: python -m src.berka download)
+data/berka/
 
 # Trained artifacts (regenerate: python -m src.train_model)
 models/

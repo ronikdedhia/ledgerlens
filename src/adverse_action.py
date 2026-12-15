@@ -5,12 +5,13 @@ Regulatory basis
 ----------------
 - **US ECOA / Regulation B (12 CFR 1002.9)**: When credit is denied,
   the creditor must provide a statement of specific reasons for the
-  adverse action. Reason codes must reflect the *principal* factors
+  adverse action. The reasons must reflect the *principal* factors
   that led to the decision.
-- **India RBI Digital Lending Guidelines (2022)**: Digital lending
-  apps must disclose key facts, including reasons for rejection.
-  The KFS (Key Fact Statement) regime requires transparent reason
-  codes for declined applications.
+- **India RBI Digital Lending Guidelines (2022)**: The guidelines focus
+  on transparency to borrowers (the Key Fact Statement covers the terms
+  of a sanctioned loan). This engine gives declined applicants a
+  plain-language explanation as a transparency practice; that is a
+  design choice, not a specific RBI reason-code requirement.
 
 Design principles
 -----------------
@@ -22,45 +23,23 @@ Design principles
    if its actual value is in the "adverse" region (e.g. expense_ratio
    > 0.8). A negative SHAP from a benign feature value never
    triggers a spurious reason.
-4. **Dual-coding**: Each reason maps to both an ECOA code and an
-   RBI-equivalent code, plus a plain-language explanation.
+4. **Dual-coding**: Each reason maps to an internal US-style code and
+   an internal India disclosure category, plus the plain-language text
+   that the notice is actually required to contain.
 
-Reason codes used here follow the FICO-style reason code taxonomy
-commonly referenced in ECOA adverse action notices:
+What the regulations actually require
+-------------------------------------
+- Reg B requires a *statement of specific reasons* in plain language
+  (§1002.9(b)(2)); it does not define numeric reason codes. The sample
+  notices in Appendix C list reasons as text. The numeric codes below are
+  this engine's own internal identifiers, used for audit logs and
+  reporting. They are not issued by any regulator.
+- The RBI Digital Lending Directions do not publish reason codes either.
+  The "DLG-xx" codes below are internal categories that group reasons
+  for the borrower-facing rejection disclosure. They are not RBI codes.
 
-  ECOA codes (illustrative, based on common industry mapping):
-    01 — Proportion of balances to credit limits is too high
-    02 — Amount owed on accounts is too high
-    03 — Level of delinquency
-    04 — Too many accounts with balances
-    05 — Too many recent inquiries
-    06 — Proportion of revolving balances is too high
-    07 — Inquiries in last 12 months
-    08 — Too many accounts recently opened
-    09 — Length of time revolving accounts have been established
-    10 — Proportion of balances to loan amounts is too high
-    11 — Amount of new credit/loan is too large
-    12 — Time since most recent account opening is too short
-    13 — Number of trades opened in last 12 months
-    14 — Serious delinquency
-    15 — Time since delinquency too recent or unknown
-    16 — Number of accounts with delinquency
-    17 — Number of accounts in good standing is too few
-    18 — Too little time since last account opened
-    19 — Too few bank revolving or open-ended accounts
-    20 — Not enough revolving account information
-    21 — Number of credit obligations is too high
-    22 — Serious delinquency and public record or collection filed
-    23 — Proportion of accounts with balances to credit limits too high
-    24 — Number of late payments on mortgage
-    25 — Ratio of revolving balances to credit limits too high
-    26 — Number of accounts with derogatory components
-    27 — Number of recent revolving trades opened
-    28 — Number of trades never late
-    29 — No recent revolving balances
-    30 — Insufficient revolving account information
-
-  For cash-flow-specific signals we add domain-extension codes:
+  Internal cash-flow reason codes (numbered from 31 to sit after the
+  01–30 bureau-style range lenders commonly use):
     31 — Cash flow is insufficient to support proposed obligation
     32 — Income stability is insufficient
     33 — Recent gambling or high-risk merchant activity detected
@@ -74,7 +53,7 @@ commonly referenced in ECOA adverse action notices:
     41 — Proposed loan payment exceeds affordable limit
     42 — Overall cash-flow profile indicates elevated repayment risk
 
-  RBI Digital Lending Guidelines equivalents (DLG codes):
+  Internal disclosure categories for India (NOT issued by RBI):
     DLG-01 — Debt-service capacity insufficient
     DLG-02 — Income regularity inadequate
     DLG-03 — High-risk transaction pattern detected

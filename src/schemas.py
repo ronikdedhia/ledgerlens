@@ -194,6 +194,10 @@ class UnderwriteRequest(BaseModel):
         None,
         description="Date of application; defaults to latest transaction date.",
     )
+    model: Optional[str] = Field(
+        None,
+        description='Model to score with: "synthetic" (default) or "berka".',
+    )
 
     @model_validator(mode="after")
     def _set_application_date_default(self) -> "UnderwriteRequest":
@@ -297,16 +301,31 @@ class AdverseActionReport(BaseModel):
     generated_at: datetime
 
 
+class CategorizedTransaction(BaseModel):
+    """One input transaction with the category the engine assigned."""
+
+    transaction_id: str
+    transaction_date: date
+    description: str
+    amount: float
+    category: TransactionCategory
+    mcc: Optional[int] = None
+    balance_after: Optional[float] = None
+    is_risk_mcc: bool = False
+
+
 class UnderwriteResponse(BaseModel):
     """Full response from the /underwrite endpoint."""
 
     borrower_id: str
     account_id: str
-    decision: str  # "approved" | "denied" | "manual_review"
+    # "approved" | "manual_review" | "denied" | "insufficient_data"
+    decision: str
     score: ModelScore
     features: FeatureSummary
     explanations: List[ExplainableFeature] = Field(default_factory=list)
     adverse_action: Optional[AdverseActionReport] = None
+    categorized_transactions: List[CategorizedTransaction] = Field(default_factory=list)
     metadata: dict = Field(default_factory=dict)
 
     model_config = {
@@ -331,6 +350,30 @@ class UnderwriteResponse(BaseModel):
     }
 
 
+class ScoreFeaturesRequest(BaseModel):
+    """
+    Score a pre-computed feature vector (what-if analysis).
+
+    Skips transaction parsing and feature engineering, then runs the same
+    scoring, affordability, thin-file and adverse-action logic as
+    /underwrite.
+    """
+
+    features: FeatureSummary
+    loan_amount_requested: float = Field(..., gt=0)
+    loan_term_months: int = Field(12, ge=1, le=60)
+    history_days: Optional[int] = Field(
+        None, ge=0,
+        description="Days of transaction history behind the features; "
+                    "omit to skip the history-length check.",
+    )
+    n_transactions_90d: Optional[int] = Field(None, ge=0)
+    borrower_id: str = "what_if"
+    account_id: str = "what_if"
+    application_date: Optional[date] = None
+    model: Optional[str] = None
+
+
 class HealthResponse(BaseModel):
     model_config = {"protected_namespaces": ()}
 
@@ -338,3 +381,4 @@ class HealthResponse(BaseModel):
     model_loaded: bool
     explainer_loaded: bool
     model_version: str
+    models_loaded: List[str] = Field(default_factory=list)
